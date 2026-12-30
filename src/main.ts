@@ -124,21 +124,33 @@ export default class EpoxyTransport implements ProxyTransport {
 		requestHeaders: RawHeaders,
 		onopen: (protocol: string, extensions: string) => void,
 		onmessage: (data: Blob | ArrayBuffer | string) => void,
-		onclose: (code: number, reason: string) => void,
-		onerror: (error: string) => void
+		onclose: (code: number, reason: string) => void
 	): [
 		(data: Blob | ArrayBuffer | string) => void,
 		(code: number, reason: string) => void,
 	] {
+		// epoxy does not support getting close code/reason. The server echoes the
+		// page's, so after a close by the page that is the one to report.
+		let closed = { code: 1005, reason: "" };
+		// a lost connection calls onerror and then onclose, and each later send
+		// calls onerror again
+		let ended = false;
+		const end = (code: number, reason: string) => {
+			if (ended) return;
+			ended = true;
+			onclose(code, reason);
+		};
+
 		let handlers = new EpoxyHandlers(
 			// epoxy does not support getting the server selected protocol/extension
 			() => onopen("", ""),
-			// epoxy does not support getting close code/reason
-			() => onclose(1000, "Closed by remote"),
-			onerror,
-			(data: Uint8Array | string) =>
+			() => end(closed.code, closed.reason),
+			() => end(1006, ""),
+			(data: Uint8Array | string) => {
+				if (ended) return;
 				//@ts-ignore
-				data instanceof Uint8Array ? onmessage(data.buffer) : onmessage(data)
+				data instanceof Uint8Array ? onmessage(data.buffer) : onmessage(data);
+			}
 		);
 
 		let headersObj: Record<string, string> = {};
@@ -157,6 +169,8 @@ export default class EpoxyTransport implements ProxyTransport {
 			protocols,
 			headersObj
 		);
+		// a failed handshake also rejects
+		ws.catch(() => end(1006, ""));
 
 		return [
 			async (data) => {
@@ -164,6 +178,7 @@ export default class EpoxyTransport implements ProxyTransport {
 				(await ws).send(data);
 			},
 			async (code, reason) => {
+				closed = { code, reason: reason || "" };
 				(await ws).close(code, reason || "");
 			},
 		];
